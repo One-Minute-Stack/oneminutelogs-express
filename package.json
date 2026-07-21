@@ -1,0 +1,56 @@
+{
+  "name": "@oneminutelogs/express",
+  "version": "1.1.0",
+  "description": "Express.js SDK for OneMinuteLogs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "npm run clean && tsup src/index.ts --format cjs --dts --splitting false --target node18",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/One-Minute-Stack/oneminutelogs-express.git"
+  },
+  "keywords": [
+    "logging",
+    "express",
+    "oneminutelogs",
+    "middleware",
+    "monitoring",
+    "observability",
+    "audit",
+    "security"
+  ],
+  "author": "OneMinute Stack",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/One-Minute-Stack/oneminutelogs-express/issues"
+  },
+  "homepage": "https://oneminutelogs.com/docs/express",
+  "peerDependencies": {
+    "express": ">=4.17.1",
+    "rxjs": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.10.0",
+    "express": "^5.2.1",
+    "typescript": "^5.3.3",
+    "rxjs": "^7.8.1",
+    "tsup": "^8.5.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
