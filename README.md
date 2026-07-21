@@ -4,7 +4,7 @@ The official Express.js/Node.js SDK for [OneMinuteLogs](https://oneminutelogs.co
 
 This package provides a lightweight, type-safe way to send structured logs to your OneMinuteLogs dashboard. It includes Express.js middleware for automatic request logging and a standalone logger for manual instrumentation.
 
-**Official Documentation:** [oneminutestack.com/docs/express](https://oneminutelogs.com/docs/express)
+**Official Documentation:** [oneminutelogs.com/docs/express](https://oneminutelogs.com/docs/express)
 
 ## Features
 
