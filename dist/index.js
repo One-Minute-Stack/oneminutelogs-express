@@ -29,18 +29,44 @@ __export(index_exports, {
 module.exports = __toCommonJS(index_exports);
 
 // src/configs/index.ts
+var SDK_NAME = "@oneminutelogs/express";
+var SDK_VERSION = "1.2.0";
+var DEFAULT_BASE_URL = "https://api.oneminutelogs.com/api/v1";
 var getEnvConfig = () => {
+  const fromEnv = typeof process !== "undefined" ? process.env.OML_BASE_URL?.trim() : void 0;
+  const baseUrl = fromEnv && fromEnv.length > 0 ? fromEnv : DEFAULT_BASE_URL;
   return {
-    baseUrl: "https://api.oneminutelogs.com/api/v1"
+    baseUrl: baseUrl.replace(/\/+$/, "")
   };
 };
 
 // src/utils/transport.ts
-var OMLTransport = class {
+var MAX_BUFFER_SIZE = 1e4;
+var FLUSH_INTERVAL_MS = 2e3;
+var liveTransports = /* @__PURE__ */ new Set();
+var sharedTransports = /* @__PURE__ */ new Map();
+var shutdownHooksInstalled = false;
+function installShutdownHooks() {
+  if (shutdownHooksInstalled) return;
+  shutdownHooksInstalled = true;
+  const flushAll = () => Promise.allSettled([...liveTransports].map((t) => t.flushNow()));
+  process.on("beforeExit", () => {
+    void flushAll();
+  });
+  const onSignal = (signal) => {
+    void flushAll().finally(() => {
+      process.removeListener(signal, onSignal);
+      process.kill(process.pid, signal);
+    });
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+}
+var OMLTransport = class _OMLTransport {
   /**
    * Creates a new transport instance.
    *
-   * @param config Logger configuration containing `apiKey`, and optionally `appName` and `environment`.
+   * @param config Logger configuration containing `apiKey`, `projectName`, and optionally `environment`.
    */
   constructor(config) {
     this.config = config;
@@ -48,41 +74,72 @@ var OMLTransport = class {
     this.buffer = [];
     /** Scheduled timer for periodic flushes. */
     this.timer = null;
-    /** Flush interval in milliseconds for buffered logs. */
-    this.flushInterval = 2e3;
     /** Indicates shutdown is in progress and new logs should be ignored. */
     this.shuttingDown = false;
     /** Indicates whether a flush is currently in progress. */
     this.isFlushing = false;
+    /** Count of records dropped because the buffer was full or a retry failed. */
+    this.droppedLogs = 0;
     const envConfig = getEnvConfig();
     this.baseUrl = envConfig.baseUrl;
     this.apiKey = config.apiKey;
-    this.appName = config.appName;
+    this.appName = config.projectName;
     this.environment = config.environment;
     this.headers = {
       "Content-Type": "application/json",
       "x-api-key": config.apiKey,
-      ...config.appName ? { "x-app-name": config.appName } : {},
+      "x-app-name": config.projectName,
       ...config.environment ? { "x-env": config.environment } : {}
     };
-    this.setupGracefulShutdown();
+    liveTransports.add(this);
+    installShutdownHooks();
   }
-  /** Queues a single log payload for sending. */
+  /**
+   * Returns a process-wide shared transport for the given config, keyed by
+   * base URL + API key. Prefer this over `new OMLTransport()` so repeated
+   * `createLogger` / `getLogs` / `getStream` calls don't leak buffers or
+   * process listeners.
+   */
+  static getShared(config) {
+    const key = `${getEnvConfig().baseUrl}::${config.apiKey}`;
+    let transport = sharedTransports.get(key);
+    if (!transport) {
+      transport = new _OMLTransport(config);
+      sharedTransports.set(key, transport);
+    }
+    return transport;
+  }
+  /** Queues a single log record for sending. */
   async send(payload) {
     if (this.shuttingDown) return;
-    this.buffer.push({
-      ...payload,
-      ingested_at: Date.now()
-    });
-    if (!this.timer) {
-      this.timer = setTimeout(() => this.flush(), this.flushInterval);
+    if (this.buffer.length >= MAX_BUFFER_SIZE) {
+      this.buffer.shift();
+      this.droppedLogs++;
+      if (this.droppedLogs === 1 || this.droppedLogs % 1e3 === 0) {
+        console.warn(
+          `OMLTransport: log buffer full (${MAX_BUFFER_SIZE}); dropped ${this.droppedLogs} record(s) so far`
+        );
+      }
     }
+    this.buffer.push(payload);
+    this.scheduleFlush(FLUSH_INTERVAL_MS);
+  }
+  /** Flushes immediately and stops accepting new logs. Used by shutdown hooks. */
+  async flushNow() {
+    this.shuttingDown = true;
+    await this.flush();
+  }
+  scheduleFlush(delay) {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      void this.flush();
+    }, delay);
   }
   buildReadHeaders(options) {
     const headers = {
       ...options?.authToken ? { Authorization: `Bearer ${options.authToken}` } : { "x-api-key": this.apiKey },
-      ...this.appName ? { "x-oml-app-name": this.appName } : {},
-      ...this.environment ? { "x-oml-env": this.environment } : {}
+      ...this.appName ? { "x-app-name": this.appName } : {},
+      ...this.environment ? { "x-env": this.environment } : {}
     };
     return headers;
   }
@@ -100,38 +157,32 @@ var OMLTransport = class {
       return;
     }
     try {
-      await fetch(`${this.baseUrl}/logs/send`, {
+      const response = await fetch(`${this.baseUrl}/logs/send`, {
         method: "POST",
         headers: this.headers,
         body: JSON.stringify({ logs: batch }),
         keepalive: true
       });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`HTTP ${response.status}: ${body.slice(0, 500)}`);
+      }
     } catch (err) {
       console.error("OMLTransport flush failed:", err);
-    }
-    this.isFlushing = false;
-  }
-  /** Registers process-level handlers (SIGINT, SIGTERM, beforeExit) */
-  setupGracefulShutdown() {
-    const shutdownHandler = async (signal) => {
-      if (this.shuttingDown) return;
-      this.shuttingDown = true;
-      try {
-        await this.flush();
-      } catch (err) {
-        console.error("[OMLTransport] Flush during shutdown failed:", err);
-      } finally {
-        process.exit(0);
+      if (!this.shuttingDown && this.buffer.length + batch.length <= MAX_BUFFER_SIZE) {
+        this.buffer.unshift(...batch);
+        this.scheduleFlush(FLUSH_INTERVAL_MS * 2);
+      } else {
+        this.droppedLogs += batch.length;
       }
-    };
-    process.on("beforeExit", () => shutdownHandler("beforeExit"));
-    process.on("SIGINT", () => shutdownHandler("SIGINT"));
-    process.on("SIGTERM", () => shutdownHandler("SIGTERM"));
+    } finally {
+      this.isFlushing = false;
+    }
   }
   /** Retrieves historical logs from the server. */
   async get(filters, options) {
     const headers = this.buildReadHeaders(options);
-    const qs = filters && Object.keys(filters).length > 0 ? `?${new URLSearchParams(filters).toString()}` : "";
+    const qs = toQueryString(filters);
     const res = await fetch(`${this.baseUrl}/logs${qs}`, { headers });
     if (!res.ok) {
       const text = await res.text();
@@ -158,10 +209,9 @@ var OMLTransport = class {
     }
     return result;
   }
-  /** Opens a Server-Sent Events (SSE) stream of live logs. */
+  /** Opens a Server-Sent Events (SSE) stream of live logs (raw byte stream). */
   stream(filters, options) {
-    const qs = new URLSearchParams(filters).toString();
-    const url = `${this.baseUrl}/logs/stream?${qs}`;
+    const url = `${this.baseUrl}/logs/stream${toQueryString(filters)}`;
     const headers = this.buildReadHeaders(options);
     const abortController = new AbortController();
     const readable = new ReadableStream({
@@ -193,102 +243,176 @@ var OMLTransport = class {
     return { body: readable };
   }
 };
+function toQueryString(filters) {
+  if (!filters) return "";
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === void 0 || value === null || value === "") continue;
+    params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+// src/utils/sse.ts
+async function* parseLogEvents(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const message = parseFrame(frame);
+        if (!message) continue;
+        for (const event of message.logs) yield event;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {
+    });
+  }
+}
+function parseFrame(frame) {
+  const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n");
+  if (!data) return null;
+  try {
+    const parsed = JSON.parse(data);
+    if (parsed && Array.isArray(parsed.logs)) {
+      return {
+        type: parsed.type === "initial" ? "initial" : "live",
+        logs: parsed.logs
+      };
+    }
+  } catch {
+  }
+  return null;
+}
+
+// src/utils/getStream.ts
+function getStream(config, filters) {
+  const transport = OMLTransport.getShared(config);
+  const { body } = transport.stream(filters);
+  const events = parseLogEvents(body);
+  return {
+    events,
+    close: () => {
+      void events.return(void 0);
+    }
+  };
+}
 
 // src/core/createLogger.ts
+function normalizeTimestamp(value) {
+  const date = value instanceof Date ? value : value === void 0 ? /* @__PURE__ */ new Date() : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new TypeError("timestamp must be a valid Date, ISO date string, or Unix timestamp");
+  }
+  return date.toISOString();
+}
 function createLogger(config) {
-  const transport = new OMLTransport(config);
+  if (!config.apiKey) throw new TypeError("apiKey is required");
+  if (!config.projectName) throw new TypeError("projectName is required");
+  const transport = OMLTransport.getShared(config);
   const send = async (payload) => {
-    const {
-      type = "info",
-      message,
-      importance,
-      subsystem,
-      operation,
-      service,
-      track,
-      security,
-      metrics,
-      timestamps,
-      appName,
-      environment
-    } = payload;
-    const finalPayload = {
-      type,
-      message,
-      importance,
-      subsystem,
-      operation,
-      service,
-      track,
-      security,
-      metrics,
-      timestamps,
-      appName: appName || config.appName || "default",
-      environment: environment || config.environment || process.env.NODE_ENV || "development"
+    if (!payload.message) throw new TypeError("message is required");
+    const record = {
+      projectName: config.projectName,
+      serviceName: config.serviceName ?? config.projectName,
+      environment: config.environment ?? process.env.NODE_ENV ?? "development",
+      level: payload.level ?? "info",
+      message: payload.message,
+      ...payload.eventName ? { eventName: payload.eventName } : {},
+      timestamp: normalizeTimestamp(payload.timestamp),
+      attributes: { ...config.defaultAttributes, ...payload.attributes },
+      resource: {
+        ...config.serviceVersion ? { "service.version": config.serviceVersion } : {},
+        "process.runtime.name": "node",
+        "process.runtime.version": process.versions.node
+      },
+      scope: { name: SDK_NAME, version: SDK_VERSION },
+      ...payload.traceId ? { traceId: payload.traceId } : {},
+      ...payload.spanId ? { spanId: payload.spanId } : {}
     };
-    await transport.send(finalPayload);
+    await transport.send(record);
   };
-  const createTypeMethod = (type) => (payload) => send({ ...payload, type });
+  const atLevel = (level) => (payload) => send({ ...payload, level });
   return {
     send,
-    info: createTypeMethod("info"),
-    error: createTypeMethod("error"),
-    metric: createTypeMethod("metric"),
-    audit: createTypeMethod("audit"),
-    warning: createTypeMethod("warning"),
-    debug: createTypeMethod("debug"),
-    success: createTypeMethod("success"),
+    trace: atLevel("trace"),
+    debug: atLevel("debug"),
+    info: atLevel("info"),
+    warn: atLevel("warn"),
+    warning: atLevel("warn"),
+    error: atLevel("error"),
+    fatal: atLevel("fatal"),
     verifyWebhook: (options) => transport.verifyWebhook(options),
+    /** Query historical logs. Returns `{ logs, count, totalCount, ... }`. */
     get: (filters) => transport.get(filters),
-    stream: (filters) => transport.stream(filters)
+    /** Subscribe to the live-log stream. Returns `{ events, close }`. */
+    stream: (filters) => getStream(config, filters)
   };
 }
 
 // src/middleware/index.ts
 function withOneMinuteLogs(config, options = {}) {
   const logger = createLogger(config);
-  const autoLog = options.autoLogRequests ?? true;
+  const autoLog = options.autoLogRequests ?? false;
   return (req, res, next) => {
     req.logger = logger;
-    if (autoLog) {
-      const start = Date.now();
-      res.on("finish", () => {
-        const duration = Date.now() - start;
-        const { method, originalUrl, ip } = req;
-        const { statusCode } = res;
-        const isError = statusCode >= 400;
-        const logMethod = isError ? logger.error : logger.info;
-        logMethod({
-          message: `${method} ${originalUrl} ${statusCode} - ${duration}ms`,
-          subsystem: "network",
-          metrics: {
-            custom: {
-              duration,
-              statusCode,
-              method
-            }
-          },
-          track: {
-            ip: ip || req.socket.remoteAddress,
-            user_agent: req.get("user-agent")
-          }
-        });
-      });
+    if (!autoLog) {
+      next();
+      return;
     }
+    const start = Date.now();
+    let logged = false;
+    const logRequest = (aborted = false) => {
+      if (logged) return;
+      logged = true;
+      const duration = Date.now() - start;
+      const route = getRoute(req);
+      const statusCode = res.statusCode;
+      const log = aborted || statusCode >= 500 ? logger.error : statusCode >= 400 ? logger.warn : logger.info;
+      log({
+        message: `${req.method} ${route} ${statusCode} - ${duration}ms`,
+        eventName: aborted ? "http.server.request.aborted" : "http.server.request",
+        attributes: {
+          "http.request.method": req.method,
+          "http.route": route,
+          "http.response.status_code": statusCode,
+          "oml.http.duration_ms": duration,
+          "oml.http.aborted": aborted
+        }
+      });
+    };
+    res.once("finish", () => {
+      logRequest(false);
+    });
+    res.once("close", () => {
+      if (!res.writableFinished) {
+        logRequest(true);
+      }
+    });
     next();
   };
+}
+function getRoute(req) {
+  const routePath = req.route?.path;
+  if (typeof routePath === "string") {
+    return `${req.baseUrl || ""}${routePath}` || "/";
+  }
+  return req.path || "/";
 }
 
 // src/utils/getLogs.ts
 async function getLogs(config, filters) {
-  const transport = new OMLTransport(config);
+  const transport = OMLTransport.getShared(config);
   return transport.get(filters);
-}
-
-// src/utils/getStream.ts
-function getStream(config, filters) {
-  const transport = new OMLTransport(config);
-  return transport.stream(filters);
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
